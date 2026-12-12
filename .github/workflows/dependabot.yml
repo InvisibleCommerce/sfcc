@@ -1,0 +1,53 @@
+name: Dependabot auto-merge
+on:
+  pull_request:
+    types: [opened, synchronize]
+
+permissions: {}
+
+jobs:
+  dependabot:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: dependabot-auto-merge-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      # This workflow only requests auto-merge. The required dependency investigation,
+      # GitHub reviews and CI still decide when GitHub may merge the PR.
+      # A human push or an unverified/non-Dependabot commit disables auto-merge.
+      - name: Auto-merge only Dependabot's own commits
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          current_head=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .head.sha)
+          if [ "$current_head" != "$HEAD_SHA" ]; then
+            echo "A newer push superseded $HEAD_SHA; its own run decides."
+            exit 0
+          fi
+          own_commits=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/commits?per_page=100" | jq --arg head "$HEAD_SHA" \
+            'length > 0 and length < 100 and .[-1].sha == $head and
+             all(.[]; .author.login == "dependabot[bot]" and .commit.verification.verified)')
+          latest_pull=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")
+          if [ "$(jq -r '.head.sha' <<< "$latest_pull")" != "$HEAD_SHA" ]; then
+            echo "A newer push superseded $HEAD_SHA before auto-merge was changed."
+            exit 0
+          fi
+          if [ "$ACTOR" = "dependabot[bot]" ] && [ "$own_commits" = true ]; then
+            gh pr merge --auto --merge --match-head-commit "$HEAD_SHA" "$PR_URL"
+          else
+            echo "$ACTOR pushed to this branch, or it has a commit that isn't Dependabot's: auto-merge is off until it's reviewed."
+            if jq -e '.auto_merge != null' <<< "$latest_pull" >/dev/null; then
+              gh pr merge --disable-auto "$PR_URL"
+            else
+              echo "Auto-merge is already disabled."
+            fi
+          fi
